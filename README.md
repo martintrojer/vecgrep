@@ -15,9 +15,12 @@ Search your codebase by meaning, not just text. Ask for "error handling for netw
 Pre-built binaries on the [releases page](https://github.com/martintrojer/vecgrep/releases), or:
 
 ```bash
-mise use github:martintrojer/vecgrep  # mise
-cargo install vecgrep                 # cargo
+brew install martintrojer/tap/vecgrep  # Homebrew (macOS & Linux)
+mise use github:martintrojer/vecgrep   # mise
+cargo install vecgrep                  # cargo
 ```
+
+Debian/Ubuntu (APT), Arch Linux (Pacman), Fedora/EPEL (Copr), and Nix packages are also available — see [docs/INSTALL.md](docs/INSTALL.md).
 
 ### AI skill for coding agents
 

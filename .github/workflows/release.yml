@@ -2,64 +2,247 @@ name: Release
 
 on:
   push:
-    tags:
-      - "v*"
+    tags: ["v*"]
 
-env:
-  CARGO_TERM_COLOR: always
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
+    name: build (${{ matrix.target }})
     strategy:
+      fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            runner: ubuntu-latest
-          - target: aarch64-unknown-linux-gnu
-            runner: ubuntu-26.04-arm
-          - target: aarch64-apple-darwin
-            runner: macos-latest
-    runs-on: ${{ matrix.runner }}
+          - os: macos-15
+            target: aarch64-apple-darwin
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: ubuntu-22.04-arm
+            target: aarch64-unknown-linux-gnu
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
-
       - uses: dtolnay/rust-toolchain@stable
-
-      - uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: ${{ runner.os }}-${{ matrix.target }}-cargo-
-
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
       - name: Build
-        run: cargo build --release
-
-      - name: Package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          TAG="${GITHUB_REF#refs/tags/}"
-          ARCHIVE="vecgrep-${TAG}-${{ matrix.target }}.tar.gz"
-          tar czf "$ARCHIVE" -C target/release vecgrep
-          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
-
+          cargo build --release --locked --target "$TARGET"
+          if [ "$TARGET" = "aarch64-apple-darwin" ]; then
+            codesign --force --sign - "target/$TARGET/release/vecgrep"
+          fi
+      - name: Smoke test
+        shell: bash
+        run: |
+          "target/${{ matrix.target }}/release/vecgrep" --version
+      - name: Package
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          name="vecgrep-${TAG}-${TARGET}"
+          mkdir "$name"
+          cp "target/${TARGET}/release/vecgrep" README.md CHANGELOG.md LICENSE "$name/"
+          tar czf "${name}.tar.gz" "$name"
+          shasum -a 256 "${name}.tar.gz" >"${name}.tar.gz.sha256"
       - uses: actions/upload-artifact@v4
         with:
           name: vecgrep-${{ matrix.target }}
-          path: ${{ env.ARCHIVE }}
+          path: |
+            vecgrep-*.tar.gz
+            vecgrep-*.tar.gz.sha256
+          if-no-files-found: error
 
   release:
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
         with:
+          path: dist
           merge-multiple: true
-
-      - uses: softprops/action-gh-release@v2
+      - name: Build .deb packages and publish GitHub release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          version=${TAG#v}
+          bash packaging/deb/build-deb.sh "$TAG" "dist/vecgrep-${TAG}-x86_64-unknown-linux-gnu.tar.gz" dist
+          bash packaging/deb/build-deb.sh "$TAG" "dist/vecgrep-${TAG}-aarch64-unknown-linux-gnu.tar.gz" dist
+          cd dist
+          cat ./*.sha256 >SHA256SUMS
+          sha256sum -c SHA256SUMS
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" ./*.tar.gz ./*.deb SHA256SUMS --clobber
+          else
+            gh release create "$TAG" --verify-tag \
+              --title "vecgrep $version" --generate-notes \
+              ./*.tar.gz ./*.deb SHA256SUMS
+          fi
+      - uses: actions/upload-artifact@v4
         with:
-          files: "*.tar.gz"
-          generate_release_notes: true
+          name: vecgrep-release-dist
+          path: |
+            dist/SHA256SUMS
+            dist/*.deb
+          if-no-files-found: error
+
+  publish-homebrew:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: vecgrep-release-dist
+          path: dist
+      - name: Update martintrojer/homebrew-tap
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        run: |
+          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then exit 0; fi
+          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/martintrojer/homebrew-tap.git" tap
+          bash packaging/homebrew/render.sh "$TAG" dist/SHA256SUMS tap/Formula/vecgrep.rb
+          cd tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/vecgrep.rb
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "vecgrep ${TAG#v}"
+          git pull --rebase origin main || true
+          git push origin HEAD
+
+  publish-apt:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: vecgrep-release-dist
+          path: dist
+      - name: Update GitHub Pages APT repository
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          APT_REPO_TOKEN: ${{ secrets.APT_REPO_TOKEN }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_KEY_ID: ${{ secrets.APT_GPG_KEY_ID }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$APT_REPO_TOKEN" ] || [ -z "$APT_GPG_PRIVATE_KEY" ] || [ -z "$APT_GPG_KEY_ID" ]; then exit 0; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq dpkg-dev apt-utils gnupg
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          git clone "https://x-access-token:${APT_REPO_TOKEN}@github.com/martintrojer/apt.git" apt-repo
+          (cd apt-repo && git checkout gh-pages)
+          bash packaging/deb/update-apt-repo.sh \
+            apt-repo "$APT_GPG_KEY_ID" "https://martintrojer.github.io/apt" \
+            dist/*.deb
+          cd apt-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Release vecgrep ${TAG#v}"
+          git pull --rebase origin gh-pages || true
+          git push origin gh-pages
+
+  publish-arch:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Update martintrojer/arch Pacman repository
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          ARCH_REPO_TOKEN: ${{ secrets.ARCH_REPO_TOKEN }}
+          APT_GPG_KEY_ID: ${{ secrets.APT_GPG_KEY_ID }}
+          APT_GPG_PRIVATE_KEY: ${{ secrets.APT_GPG_PRIVATE_KEY }}
+          APT_GPG_PASSPHRASE: ${{ secrets.APT_GPG_PASSPHRASE }}
+        run: |
+          if [ -z "$ARCH_REPO_TOKEN" ] || [ -z "$APT_GPG_KEY_ID" ] || [ -z "$APT_GPG_PRIVATE_KEY" ]; then exit 0; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq zstd gnupg
+          export GNUPGHOME="$(mktemp -d)"
+          chmod 700 "$GNUPGHOME"
+          printf '%s\n' "$APT_GPG_PRIVATE_KEY" | gpg --batch --import
+          mkdir -p arch-pkgs
+          bash packaging/arch/build-pkg.sh "$TAG" x86_64 \
+            "dist/vecgrep-${TAG}-x86_64-unknown-linux-gnu.tar.gz" arch-pkgs
+          bash packaging/arch/build-pkg.sh "$TAG" aarch64 \
+            "dist/vecgrep-${TAG}-aarch64-unknown-linux-gnu.tar.gz" arch-pkgs
+          git clone --branch gh-pages --single-branch \
+            "https://x-access-token:${ARCH_REPO_TOKEN}@github.com/martintrojer/arch.git" arch-repo
+          bash packaging/arch/update-arch-repo.sh \
+            arch-repo "$APT_GPG_KEY_ID" "https://martintrojer.github.io/arch" arch-pkgs/*.pkg.tar.zst
+          cd arch-repo
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then exit 0; fi
+          git commit -m "Release vecgrep ${TAG#v}"
+          git pull --rebase origin gh-pages || true
+          git push origin gh-pages
+
+  publish-copr:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-rc') && !contains(github.ref_name, '-beta') && !contains(github.ref_name, '-alpha') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Submit SRPM to Fedora Copr
+        shell: bash
+        env:
+          TAG: ${{ github.ref_name }}
+          COPR_CONFIG: ${{ secrets.COPR_CONFIG }}
+        run: |
+          if [ -z "$COPR_CONFIG" ]; then exit 0; fi
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq rpm python3-venv
+          mkdir -p ~/.config rpmbuild/SOURCES rpmbuild/SPECS rpmbuild/SRPMS
+          printf '%s\n' "$COPR_CONFIG" >~/.config/copr
+          chmod 600 ~/.config/copr
+          cp dist/vecgrep-"$TAG"-*-unknown-linux-gnu.tar.gz rpmbuild/SOURCES/
+          bash packaging/copr/render.sh "$TAG" rpmbuild/SPECS/vecgrep.spec
+          rpmbuild --define "_topdir $PWD/rpmbuild" -bs rpmbuild/SPECS/vecgrep.spec
+          srpm=$(ls rpmbuild/SRPMS/vecgrep-*.src.rpm | head -1)
+          python3 -m venv .copr-venv
+          .copr-venv/bin/pip install -q copr-cli
+          .copr-venv/bin/copr-cli build --nowait martintrojer/vecgrep "$srpm"
